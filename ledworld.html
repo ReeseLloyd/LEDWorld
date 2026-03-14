@@ -1,0 +1,347 @@
+<!DOCTYPE html>
+<html lang="en"><head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>LEDWorld v0.1</title>
+<style>
+* { margin: 0; padding: 0; box-sizing: border-box; }
+body {
+  background: #05060f;
+  color: #445;
+  font-family: monospace;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  min-height: 100vh;
+  gap: 14px;
+  padding: 20px;
+  user-select: none;
+}
+h1 { font-size: 11px; letter-spacing: 4px; color: #222533; text-transform: uppercase; }
+canvas { display: block; }
+.controls { display: flex; gap: 10px; align-items: center; }
+label { font-size: 11px; color: #334; letter-spacing: 1px; }
+input[type="number"] {
+  background: #0c0d1a; color: #6677aa; border: 1px solid #191b2e;
+  padding: 5px 8px; font-family: monospace; font-size: 11px;
+  width: 80px; outline: none; text-align: center;
+}
+button {
+  background: #0c0d1a; color: #445; border: 1px solid #191b2e;
+  padding: 5px 14px; font-family: monospace; font-size: 11px;
+  letter-spacing: 1px; cursor: pointer; outline: none;
+}
+button:hover { background: #131525; color: #6677aa; border-color: #252840; }
+</style>
+</head>
+<body>
+<h1>LED World</h1>
+<canvas id="c"></canvas>
+<div class="controls">
+  <label>SEED</label>
+  <input type="number" id="seedInput" min="1" max="99999">
+  <button id="btn">⟳ New World</button>
+</div>
+
+<script>
+// ── Constants ──────────────────────────────────────────────────────────────
+// To upgrade resolution later: change W=400, H=200, CELL=4
+const W = 200, H = 100, N = W * H, CELL = 5;
+
+// ── Biome IDs ──────────────────────────────────────────────────────────────
+const B = {
+  DEEP_OCEAN: 0, OCEAN: 1, COAST: 2,
+  ICE: 3, TUNDRA: 4, TAIGA: 5,
+  TEMP_FOREST: 6, GRASSLAND: 7, SHRUBLAND: 8,
+  DESERT: 9, SAVANNA: 10, TROPIC_FOREST: 11, RAINFOREST: 12,
+  MOUNTAIN: 13, SNOW_PEAK: 14, RIVER: 15,
+};
+
+// [R, G, B] per biome — tuned for #05060f dark background
+const BGR = [
+  [ 12,  28,  95],  //  0  deep ocean
+  [ 20,  55, 145],  //  1  ocean
+  [ 45, 105, 175],  //  2  coast (shallow)
+  [200, 215, 240],  //  3  ice
+  [ 90, 110,  85],  //  4  tundra
+  [ 30,  85,  60],  //  5  taiga
+  [ 40, 130,  55],  //  6  temperate forest
+  [105, 160,  45],  //  7  grassland
+  [130, 120,  60],  //  8  shrubland
+  [195, 160,  60],  //  9  desert
+  [155, 140,  45],  // 10  savanna
+  [ 25, 120,  45],  // 11  tropical forest
+  [ 10,  95,  30],  // 12  rainforest
+  [110, 100,  90],  // 13  mountain
+  [225, 230, 235],  // 14  snow peak
+  [ 60, 130, 210],  // 15  river
+];
+
+// ── Seeded Perlin Noise ────────────────────────────────────────────────────
+class Noise {
+  constructor(seed) {
+    const p = Array.from({length: 256}, (_, i) => i);
+    let s = (seed | 0) || 1;
+    const rng = () => { s ^= s << 13; s ^= s >> 17; s ^= s << 5; return (s >>> 0) / 4294967296; };
+    for (let i = 255; i > 0; i--) { const j = Math.floor(rng() * (i+1)); [p[i], p[j]] = [p[j], p[i]]; }
+    this.perm = new Uint8Array(512);
+    for (let i = 0; i < 512; i++) this.perm[i] = p[i & 255];
+  }
+  _fade(t) { return t * t * t * (t * (t * 6 - 15) + 10); }
+  _grad(h, x, y) { return ((h & 1) ? -x : x) + ((h & 2) ? -y : y); }
+  at(x, y) {
+    const X = Math.floor(x) & 255, Y = Math.floor(y) & 255;
+    const xf = x - Math.floor(x), yf = y - Math.floor(y);
+    const u = this._fade(xf), v = this._fade(yf), p = this.perm;
+    const aa = p[p[X]+Y], ab = p[p[X]+Y+1], ba = p[p[X+1]+Y], bb = p[p[X+1]+Y+1];
+    const L = (a, b, t) => a + t * (b - a);
+    return L(L(this._grad(aa, xf, yf),   this._grad(ba, xf-1, yf),   u),
+             L(this._grad(ab, xf, yf-1), this._grad(bb, xf-1, yf-1), u), v);
+  }
+  fbm(x, y, oct = 6) {
+    let v = 0, a = 0.5, f = 1, s = 0;
+    for (let i = 0; i < oct; i++) { v += this.at(x*f, y*f) * a; s += a; a *= 0.5; f *= 2; }
+    return v / s;
+  }
+}
+
+// ── Generation ────────────────────────────────────────────────────────────
+const lerp = (a, b, t) => a + (b - a) * t;
+
+// Latitude moisture bands: equatorial wet → subtropical dry → temperate → polar dry
+function latMoisture(lat) {
+  if (lat < 0.10) return 0.82;
+  if (lat < 0.30) return lerp(0.82, 0.20, (lat - 0.10) / 0.20);
+  if (lat < 0.50) return lerp(0.20, 0.58, (lat - 0.30) / 0.20);
+  if (lat < 0.70) return lerp(0.58, 0.35, (lat - 0.50) / 0.20);
+  return             lerp(0.35, 0.12, (lat - 0.70) / 0.30);
+}
+
+function classifyBiome(h, t, m, seaLv, mountLv) {
+  // Water
+  if (h < seaLv) {
+    const d = (seaLv - h) / seaLv;
+    return d > 0.55 ? B.DEEP_OCEAN : d > 0.15 ? B.OCEAN : B.COAST;
+  }
+  // Mountain
+  if (h >= mountLv) return t < 0.35 ? B.SNOW_PEAK : B.MOUNTAIN;
+  // Land — temperature × moisture
+  if (t < 0.15) return B.ICE;
+  if (t < 0.30) return B.TUNDRA;
+  if (t < 0.50) return m > 0.35 ? B.TAIGA : B.TUNDRA;
+  if (t < 0.70) {
+    if (m < 0.25) return B.SHRUBLAND;
+    if (m < 0.45) return B.GRASSLAND;
+    return B.TEMP_FOREST;
+  }
+  // Hot
+  if (m < 0.22) return B.DESERT;
+  if (m < 0.40) return B.SAVANNA;
+  if (m < 0.62) return B.TROPIC_FOREST;
+  return B.RAINFOREST;
+}
+
+function buildRivers(elev, biomes, seaLv) {
+  const flow  = new Int32Array(N).fill(-1);
+  const accum = new Float32Array(N).fill(1);
+
+  // Flow direction: steepest 8-neighbour descent
+  for (let y = 0; y < H; y++) {
+    for (let x = 0; x < W; x++) {
+      const i = y * W + x;
+      if (elev[i] < seaLv) continue;
+      let lo = elev[i], li = -1;
+      for (let dy = -1; dy <= 1; dy++) {
+        for (let dx = -1; dx <= 1; dx++) {
+          if (!dx && !dy) continue;
+          const nx = x + dx, ny = y + dy;
+          if (nx < 0 || nx >= W || ny < 0 || ny >= H) continue;
+          const ni = ny * W + nx;
+          if (elev[ni] < lo) { lo = elev[ni]; li = ni; }
+        }
+      }
+      flow[i] = li;
+    }
+  }
+
+  // Accumulate flow high → low
+  const land = [];
+  for (let i = 0; i < N; i++) if (elev[i] >= seaLv) land.push(i);
+  land.sort((a, b) => elev[b] - elev[a]);
+  for (const i of land) if (flow[i] >= 0) accum[flow[i]] += accum[i];
+
+  // Mark rivers above threshold
+  const THRESH = 120;
+  for (let i = 0; i < N; i++) {
+    if (elev[i] >= seaLv && accum[i] >= THRESH) biomes[i] = B.RIVER;
+  }
+}
+
+function generate(seed) {
+  // Three independently-seeded noise layers
+  const n1 = new Noise(seed);               // elevation
+  const n2 = new Noise(seed ^ 0x9E3779B9);  // warp
+  const n3 = new Noise(seed ^ 0x517CC1B7);  // moisture variation
+
+  // 1. Elevation — domain-warped fbm
+  const elev = new Float32Array(N);
+  for (let y = 0; y < H; y++) {
+    for (let x = 0; x < W; x++) {
+      const nx = x * 0.008, ny = y * 0.008;
+      const wx = n2.fbm(nx * 1.5,       ny * 1.5,       4);
+      const wy = n2.fbm(nx * 1.5 + 5.2, ny * 1.5 + 1.3, 4);
+      elev[y * W + x] = n1.fbm(nx + wx * 0.35, ny + wy * 0.35, 6);
+    }
+  }
+
+  // Normalise to [0, 1]
+  let mn = Infinity, mx = -Infinity;
+  for (let i = 0; i < N; i++) { mn = Math.min(mn, elev[i]); mx = Math.max(mx, elev[i]); }
+  const span = mx - mn || 1;
+  for (let i = 0; i < N; i++) elev[i] = (elev[i] - mn) / span;
+
+  // East/west ocean border — avoids wrap seam and frames the map
+  const FADE = 15;
+  for (let y = 0; y < H; y++)
+    for (let x = 0; x < W; x++) {
+      const d = Math.min(x, W - 1 - x);
+      if (d < FADE) { const t = d / FADE; elev[y * W + x] *= t * t; }
+    }
+
+  // 2. Adaptive sea level (55th pct → ~55% water) and mountain line (88th pct)
+  const sorted = Float32Array.from(elev).sort((a, b) => a - b);
+  const seaLv  = sorted[Math.floor(N * 0.55)];
+  const mountLv = sorted[Math.floor(N * 0.88)];
+
+  // 3. Rain shadow — prevailing west→east wind dries land east of mountains
+  const shadow = new Float32Array(N);
+  for (let y = 0; y < H; y++) {
+    let acc = 0;
+    for (let x = 0; x < W; x++) {
+      const i = y * W + x;
+      if (elev[i] >= mountLv) acc = Math.min(0.5, acc + 0.7 * (elev[i] - mountLv) / Math.max(0.01, 1 - mountLv));
+      else acc *= 0.90;
+      shadow[i] = acc;
+    }
+  }
+
+  // 4. Moisture — noise variation + latitude bands − rain shadow
+  const moist = new Float32Array(N);
+  for (let y = 0; y < H; y++) {
+    const lat  = Math.abs(y / (H - 1) - 0.5) * 2;   // 0=equator, 1=pole
+    const latM = latMoisture(lat);
+    for (let x = 0; x < W; x++) {
+      const i  = y * W + x;
+      const nm = n3.fbm(x * 0.020, y * 0.020, 5) * 0.5 + 0.5;
+      moist[i] = Math.max(0, Math.min(1, nm * 0.45 + latM * 0.55 - shadow[i] * 0.6));
+    }
+  }
+
+  // 5. Temperature — latitude cosine gradient + elevation cooling
+  const temp = new Float32Array(N);
+  for (let y = 0; y < H; y++) {
+    const lat   = Math.abs(y / (H - 1) - 0.5) * 2;
+    const baseT = Math.cos(lat * Math.PI / 2);       // 1.0 equator → 0.0 pole
+    for (let x = 0; x < W; x++) {
+      const i  = y * W + x;
+      const ea = Math.max(0, (elev[i] - seaLv) / (1 - seaLv));  // normalised land elevation
+      temp[i]  = Math.max(0, Math.min(1, baseT - ea * 0.38));
+    }
+  }
+
+  // 6. Classify biomes
+  const biomes = new Uint8Array(N);
+  for (let i = 0; i < N; i++) biomes[i] = classifyBiome(elev[i], temp[i], moist[i], seaLv, mountLv);
+
+  // 7. Rivers (mutates biomes)
+  buildRivers(elev, biomes, seaLv);
+
+  return { biomes, elev, seaLv };
+}
+
+// ── Rendering ──────────────────────────────────────────────────────────────
+const canvas   = document.getElementById('c');
+const ctx      = canvas.getContext('2d');
+canvas.width   = W * CELL;
+canvas.height  = H * CELL;
+
+// Soft circular dot kernel — identical formula to sibling prototypes
+const kern = new Float32Array(CELL * CELL);
+{
+  const h = CELL * 0.5;
+  for (let py = 0; py < CELL; py++)
+    for (let px = 0; px < CELL; px++) {
+      const dx = px - h + 0.5, dy = py - h + 0.5;
+      const d  = Math.sqrt(dx*dx + dy*dy) / (h * 0.88);
+      kern[py * CELL + px] = Math.max(0, 1 - d * d);
+    }
+}
+
+const imgData  = ctx.createImageData(W * CELL, H * CELL);
+const buf      = imgData.data;
+const rowBytes = W * CELL * 4;
+
+function render(world) {
+  const { biomes, elev, seaLv } = world;
+
+  for (let cy = 0; cy < H; cy++) {
+    for (let cx = 0; cx < W; cx++) {
+      const i  = cy * W + cx;
+      const bm = biomes[i];
+      let lr = BGR[bm][0], lg = BGR[bm][1], lb = BGR[bm][2];
+
+      if (elev[i] >= seaLv && bm !== B.RIVER) {
+        // Hillshading — light from upper-left
+        const dL = cx > 0 ? elev[i] - elev[cy * W + cx - 1] : 0;
+        const dU = cy > 0 ? elev[i] - elev[(cy - 1) * W + cx] : 0;
+        const sh = Math.max(0.65, Math.min(1.35, 1 + (dL + dU) * 3.5));
+        lr = Math.min(255, lr * sh) | 0;
+        lg = Math.min(255, lg * sh) | 0;
+        lb = Math.min(255, lb * sh) | 0;
+      } else if (elev[i] < seaLv) {
+        // Ocean depth darkening
+        const depth = Math.min(1, (seaLv - elev[i]) / seaLv);
+        const ds = 1 - depth * 0.5;
+        lr = lr * ds | 0; lg = lg * ds | 0; lb = lb * ds | 0;
+      }
+
+      const ox = cx * CELL, oy = cy * CELL;
+      for (let py = 0; py < CELL; py++) {
+        const row = (oy + py) * rowBytes + ox * 4;
+        for (let px = 0; px < CELL; px++) {
+          const k  = kern[py * CELL + px];
+          const pi = row + px * 4;
+          buf[pi  ] = lr * k | 0;
+          buf[pi+1] = lg * k | 0;
+          buf[pi+2] = (lb * k + (1 - k) * 5) | 0;
+          buf[pi+3] = 255;
+        }
+      }
+    }
+  }
+
+  ctx.putImageData(imgData, 0, 0);
+}
+
+// ── UI ─────────────────────────────────────────────────────────────────────
+function build(seed) {
+  document.getElementById('seedInput').value = seed;
+  const url = new URL(location.href);
+  url.searchParams.set('seed', seed);
+  history.replaceState(null, '', url);
+  render(generate(seed));
+}
+
+document.getElementById('btn').addEventListener('click', () => {
+  build(1 + Math.floor(Math.random() * 99998));
+});
+document.getElementById('seedInput').addEventListener('change', e => {
+  build(Math.max(1, Math.min(99999, parseInt(e.target.value) || 1)));
+});
+
+const urlSeed = parseInt(new URLSearchParams(location.search).get('seed'));
+build(urlSeed || (1 + Math.floor(Math.random() * 99998)));
+</script>
+</body>
+</html>
