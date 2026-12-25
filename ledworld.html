@@ -2,7 +2,7 @@
 <html lang="en"><head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>LEDWorld v0.1</title>
+<title>LEDWorld v1.8</title>
 <style>
 * { margin: 0; padding: 0; box-sizing: border-box; }
 body {
@@ -25,7 +25,7 @@ label { font-size: 11px; color: #334; letter-spacing: 1px; }
 input[type="number"] {
   background: #0c0d1a; color: #6677aa; border: 1px solid #191b2e;
   padding: 5px 8px; font-family: monospace; font-size: 11px;
-  width: 80px; outline: none; text-align: center;
+  width: 110px; outline: none; text-align: center;
 }
 button {
   background: #0c0d1a; color: #445; border: 1px solid #191b2e;
@@ -33,6 +33,24 @@ button {
   letter-spacing: 1px; cursor: pointer; outline: none;
 }
 button:hover { background: #131525; color: #6677aa; border-color: #252840; }
+button.active { background: #111320; color: #8899cc; border-color: #353858; }
+.sep { color: #1a1c2e; }
+#yearDisplay { color: #6677aa; min-width: 10ch; display: inline-block; text-align: right; }
+.meters { display: flex; gap: 20px; align-items: center; }
+.meter { display: flex; flex-direction: column; align-items: center; gap: 4px; }
+.meter-track {
+  position: relative; width: 72px; height: 3px;
+  background: #0c0d1a; border: 1px solid #191b2e; border-radius: 2px;
+}
+.meter-track::after {
+  content: ''; position: absolute; left: 50%; top: -2px;
+  width: 1px; height: 7px; background: #191b2e;
+}
+.meter-dot {
+  position: absolute; width: 6px; height: 6px; border-radius: 50%;
+  top: -1.5px; transform: translateX(-50%);
+}
+.meter-label { font-size: 9px; letter-spacing: 1px; color: #272938; }
 </style>
 </head>
 <body>
@@ -40,14 +58,35 @@ button:hover { background: #131525; color: #6677aa; border-color: #252840; }
 <canvas id="c"></canvas>
 <div class="controls">
   <label>SEED</label>
-  <input type="number" id="seedInput" min="1" max="99999">
+  <input type="number" id="seedInput" min="1" max="9999999999">
   <button id="btn">⟳ New World</button>
+  <span class="sep">|</span>
+  <button id="pauseBtn">⏸ Pause</button>
+  <button class="speed-btn" data-speed="1">×1</button>
+  <button class="speed-btn" data-speed="10">×10</button>
+  <button class="speed-btn" data-speed="100">×100</button>
+  <button class="speed-btn" data-speed="1000">×1000</button>
+  <span class="sep">|</span>
+  <label>YEAR <span id="yearDisplay">0</span></label>
+</div>
+<div class="meters">
+  <div class="meter">
+    <div class="meter-track"><div class="meter-dot" id="mSeasonDot"></div></div>
+    <span class="meter-label">SEASON</span>
+  </div>
+  <div class="meter">
+    <div class="meter-track"><div class="meter-dot" id="mDriftDot"></div></div>
+    <span class="meter-label">DRIFT · 300YR</span>
+  </div>
+  <div class="meter">
+    <div class="meter-track"><div class="meter-dot" id="mGlacialDot"></div></div>
+    <span class="meter-label">GLACIAL · 2000YR</span>
+  </div>
 </div>
 
 <script>
 // ── Constants ──────────────────────────────────────────────────────────────
-// To upgrade resolution later: change W=400, H=200, CELL=4
-const W = 200, H = 100, N = W * H, CELL = 5;
+const W = 400, H = 200, N = W * H, CELL = 4;
 
 // ── Biome IDs ──────────────────────────────────────────────────────────────
 const B = {
@@ -63,7 +102,7 @@ const BGR = [
   [ 12,  28,  95],  //  0  deep ocean
   [ 20,  55, 145],  //  1  ocean
   [ 45, 105, 175],  //  2  coast (shallow)
-  [200, 215, 240],  //  3  ice
+  [215, 230, 252],  //  3  ice
   [ 90, 110,  85],  //  4  tundra
   [ 30,  85,  60],  //  5  taiga
   [ 40, 130,  55],  //  6  temperate forest
@@ -74,7 +113,7 @@ const BGR = [
   [ 25, 120,  45],  // 11  tropical forest
   [ 10,  95,  30],  // 12  rainforest
   [110, 100,  90],  // 13  mountain
-  [225, 230, 235],  // 14  snow peak
+  [248, 252, 255],  // 14  snow peak
   [ 60, 130, 210],  // 15  river
 ];
 
@@ -124,8 +163,12 @@ function classifyBiome(h, t, m, seaLv, mountLv) {
     const d = (seaLv - h) / seaLv;
     return d > 0.55 ? B.DEEP_OCEAN : d > 0.15 ? B.OCEAN : B.COAST;
   }
-  // Mountain
-  if (h >= mountLv) return t < 0.35 ? B.SNOW_PEAK : B.MOUNTAIN;
+  // Mountain — snow line rises with elevation (highest tropical peaks can reach snow)
+  if (h >= mountLv) {
+    const peakFrac   = (h - mountLv) / Math.max(0.001, 1 - mountLv);
+    const snowThresh = 0.35 + peakFrac * 0.20;  // 0.35 at mountain base → 0.55 at max elevation
+    return t < snowThresh ? B.SNOW_PEAK : B.MOUNTAIN;
+  }
   // Land — temperature × moisture
   if (t < 0.15) return B.ICE;
   if (t < 0.30) return B.TUNDRA;
@@ -142,15 +185,17 @@ function classifyBiome(h, t, m, seaLv, mountLv) {
   return B.RAINFOREST;
 }
 
-function buildRivers(elev, biomes, seaLv) {
+// Returns { rivers, flow }: Uint8Array river mask and Int32Array flow directions.
+// Flow is computed for ALL cells (including submarine) so rivers can be extended
+// through newly-exposed seabed during low sea level glacial phases.
+function buildRivers(elev, seaLv) {
   const flow  = new Int32Array(N).fill(-1);
   const accum = new Float32Array(N).fill(1);
 
-  // Flow direction: steepest 8-neighbour descent
+  // Flow direction: steepest 8-neighbour descent for ALL cells
   for (let y = 0; y < H; y++) {
     for (let x = 0; x < W; x++) {
       const i = y * W + x;
-      if (elev[i] < seaLv) continue;
       let lo = elev[i], li = -1;
       for (let dy = -1; dy <= 1; dy++) {
         for (let dx = -1; dx <= 1; dx++) {
@@ -165,17 +210,19 @@ function buildRivers(elev, biomes, seaLv) {
     }
   }
 
-  // Accumulate flow high → low
+  // Accumulate flow high → low (land cells only; ocean doesn't contribute)
   const land = [];
   for (let i = 0; i < N; i++) if (elev[i] >= seaLv) land.push(i);
   land.sort((a, b) => elev[b] - elev[a]);
   for (const i of land) if (flow[i] >= 0) accum[flow[i]] += accum[i];
 
-  // Mark rivers above threshold
+  // Build mask (land cells only)
+  const rivers = new Uint8Array(N);
   const THRESH = 120;
   for (let i = 0; i < N; i++) {
-    if (elev[i] >= seaLv && accum[i] >= THRESH) biomes[i] = B.RIVER;
+    if (elev[i] >= seaLv && accum[i] >= THRESH) rivers[i] = 1;
   }
+  return { rivers, flow };
 }
 
 function generate(seed) {
@@ -211,7 +258,7 @@ function generate(seed) {
 
   // 2. Adaptive sea level (55th pct → ~55% water) and mountain line (88th pct)
   const sorted = Float32Array.from(elev).sort((a, b) => a - b);
-  const seaLv  = sorted[Math.floor(N * 0.55)];
+  const seaLv   = sorted[Math.floor(N * 0.55)];
   const mountLv = sorted[Math.floor(N * 0.88)];
 
   // 3. Rain shadow — prevailing west→east wind dries land east of mountains
@@ -246,7 +293,7 @@ function generate(seed) {
     for (let x = 0; x < W; x++) {
       const i  = y * W + x;
       const ea = Math.max(0, (elev[i] - seaLv) / (1 - seaLv));  // normalised land elevation
-      temp[i]  = Math.max(0, Math.min(1, baseT - ea * 0.38));
+      temp[i]  = Math.max(0, Math.min(1, baseT - ea * 0.65));
     }
   }
 
@@ -254,10 +301,245 @@ function generate(seed) {
   const biomes = new Uint8Array(N);
   for (let i = 0; i < N; i++) biomes[i] = classifyBiome(elev[i], temp[i], moist[i], seaLv, mountLv);
 
-  // 7. Rivers (mutates biomes)
-  buildRivers(elev, biomes, seaLv);
+  // 7. Rivers — build mask and flow directions, then apply to initial biomes
+  const { rivers, flow } = buildRivers(elev, seaLv);
+  for (let i = 0; i < N; i++) if (rivers[i]) biomes[i] = B.RIVER;
 
-  return { biomes, elev, seaLv };
+  return { seed, biomes, elev, seaLv, mountLv, temp, moist, rivers, flow };
+}
+
+// ── Soft biome colour ─────────────────────────────────────────────────────
+// Returns a float [r, g, b] that blends smoothly across biome boundaries
+// rather than snapping at hard thresholds.
+// BW  = blend half-width in temp/moisture space (±0.05 around each threshold).
+// BWE = blend half-width in normalised elevation space (land/water, land/mountain).
+const BW = 0.05, BWE = 0.020;
+function softBiomeColor(h, t, m, seaLv, mountLv) {
+  const bl = (v, thr, w) => Math.max(0, Math.min(1, (v - thr) / (2*w) + 0.5));
+  const mx = (a, b, f) => [a[0]+(b[0]-a[0])*f, a[1]+(b[1]-a[1])*f, a[2]+(b[2]-a[2])*f];
+
+  // Water: coast → ocean → deep ocean blended by depth
+  const waterC = () => {
+    const d = Math.max(0, (seaLv - h) / seaLv);
+    return mx(mx(BGR[B.COAST], BGR[B.OCEAN], bl(d,0.15,BW)), BGR[B.DEEP_OCEAN], bl(d,0.55,BW));
+  };
+
+  // Mountain: snow peak ↔ mountain rock by temp + elevation-adjusted snow line
+  const mountC = () => {
+    const pf = (h - mountLv) / Math.max(0.001, 1 - mountLv);
+    return mx(BGR[B.SNOW_PEAK], BGR[B.MOUNTAIN], bl(t, 0.35 + pf*0.20, BW));
+  };
+
+  // Land: continuous gradient across temperature × moisture space
+  const landC = () => {
+    const coolC = mx(BGR[B.TUNDRA], BGR[B.TAIGA], bl(m,0.35,BW));
+    const tempC = mx(mx(BGR[B.SHRUBLAND], BGR[B.GRASSLAND], bl(m,0.25,BW)), BGR[B.TEMP_FOREST], bl(m,0.45,BW));
+    const hotC  = mx(mx(mx(BGR[B.DESERT], BGR[B.SAVANNA], bl(m,0.22,BW)), BGR[B.TROPIC_FOREST], bl(m,0.40,BW)), BGR[B.RAINFOREST], bl(m,0.62,BW));
+    let c = mx(BGR[B.ICE], BGR[B.TUNDRA], bl(t,0.15,BW));
+    c = mx(c, coolC, bl(t,0.30,BW));
+    c = mx(c, tempC, bl(t,0.50,BW));
+    c = mx(c, hotC,  bl(t,0.70,BW));
+    return c;
+  };
+
+  // Elevation zones with blend bands at each boundary
+  if (h < seaLv - BWE) return waterC();
+  if (h < seaLv + BWE) return mx(waterC(), landC(), bl(h, seaLv, BWE));
+  if (h < mountLv - BWE) return landC();
+  if (h < mountLv + BWE) return mx(landC(), mountC(), bl(h, mountLv, BWE));
+  return mountC();
+}
+
+// ── Seasonal simulation & climate drift ───────────────────────────────────
+// Max temperature shift at the poles per season (in temp [0–1] units).
+// At amplitude 0.15, polar cells swing ±0.15 — enough to visibly breathe ice caps.
+const SEASON_AMP = 0.15;
+
+// Long-term climate drift: slow sinusoidal global temperature offset.
+// Affects all latitudes equally (unlike seasons which are latitude-weighted).
+// Full cycle every DRIFT_PERIOD simulated years; amplitude ±DRIFT_AMP.
+const DRIFT_AMP    = 0.07;
+const DRIFT_PERIOD = 300;
+
+// Glacial cycles: very slow oscillation that advances ice sheets from the poles
+// and lowers sea level as water locks into ice. Period ~10× longer than drift.
+// Temperature effect is latitude-weighted (|signedLat|) — strongest at poles,
+// zero at equator — so ice visibly advances / retreats across mid-latitudes.
+// Sea level shifts in phase with temperature: warm → higher sea, cold → lower sea.
+const GLACIAL_PERIOD   = 2000;   // years per full glacial cycle
+const GLACIAL_TEMP_AMP = 0.12;   // max temperature depression at poles
+const GLACIAL_SEA_AMP  = 0.050;  // sea level shift (normalised elevation units)
+
+// Pre-allocated buffer — avoids per-frame allocation and GC pressure
+const animBiomesBuffer = new Uint8Array(N);
+
+// ── Smoothed colour state ──────────────────────────────────────────────────
+// Per-cell base RGB that exponentially approaches the current biome's target
+// colour. Hillshading and depth effects are applied on top each frame.
+// Rate in real-seconds⁻¹ (not simulated years) so the visual transition speed
+// is constant regardless of simulation speed. At rate=3 the time constant is
+// ~0.33 real seconds: seasons remain gently visible at ×1 but average out
+// completely at ×100+, leaving only the slower drift cycle visible.
+const TRANSITION_RATE = 3;
+const sr = new Float32Array(N);  // red
+const sg = new Float32Array(N);  // green
+const sb = new Float32Array(N);  // blue
+
+// yearFrac:          position within the current year cycle, 0–1.
+// globalTempOffset:  additive temperature offset applied uniformly to all cells
+//                    (used for long-term climate drift).
+// glacialTempOffset: additive temperature offset weighted by |signedLat|, so
+//                    poles cool/warm fully while the equator is unaffected.
+// dynamicSeaLv:      sea level to use for biome classification this frame;
+//                    may differ from world.seaLv during glacial cycles.
+// Returns animBiomesBuffer (mutated in place) with adjusted biomes.
+function simulateSeason(world, yearFrac, globalTempOffset = 0, glacialTempOffset = 0, dynamicSeaLv = null) {
+  const { temp, moist, elev, seaLv: baseSeaLv, mountLv, rivers, flow } = world;
+  const seaLv = dynamicSeaLv !== null ? dynamicSeaLv : baseSeaLv;
+
+  // seasonOffset > 0 = northern summer (north warmer, south cooler)
+  const seasonOffset = SEASON_AMP * Math.sin(yearFrac * Math.PI * 2);
+
+  for (let y = 0; y < H; y++) {
+    // signedLat: +1 = north pole (y=0), −1 = south pole (y=H−1)
+    const signedLat = (0.5 - y / (H - 1)) * 2;
+    // Seasonal shift: latitude-weighted asymmetric (N/S poles in opposite phase)
+    // Drift: uniform across all latitudes
+    // Glacial: latitude-weighted symmetric (|lat|), so both poles cool equally
+    const tShift = seasonOffset * signedLat + globalTempOffset + glacialTempOffset * Math.abs(signedLat);
+    for (let x = 0; x < W; x++) {
+      const i = y * W + x;
+      const t = Math.max(0, Math.min(1, temp[i] + tShift));
+      animBiomesBuffer[i] = classifyBiome(elev[i], t, moist[i], seaLv, mountLv);
+    }
+  }
+
+  // Rivers are fixed geographic features — only apply where still above water
+  for (let i = 0; i < N; i++) if (rivers[i] && elev[i] >= seaLv) animBiomesBuffer[i] = B.RIVER;
+
+  // When sea level has dropped, extend each river mouth downstream through the
+  // newly-exposed seabed until it reaches the current shoreline.
+  if (seaLv < baseSeaLv) {
+    for (let i = 0; i < N; i++) {
+      if (animBiomesBuffer[i] !== B.RIVER) continue;
+      const j = flow[i];
+      // Only start traces from mouth cells (flow leads into former ocean)
+      if (j < 0 || elev[j] >= baseSeaLv) continue;
+      let k = j;
+      while (k >= 0 && elev[k] < baseSeaLv && elev[k] >= seaLv) {
+        animBiomesBuffer[k] = B.RIVER;
+        k = flow[k];
+      }
+    }
+  }
+
+  return animBiomesBuffer;
+}
+
+// ── Wildfire & Volcanism ───────────────────────────────────────────────────
+// Flammability by biome ID (0 = non-flammable)
+const FLAMMABILITY = new Float32Array(16);
+FLAMMABILITY[B.SAVANNA]       = 0.85;
+FLAMMABILITY[B.GRASSLAND]     = 0.80;
+FLAMMABILITY[B.SHRUBLAND]     = 0.70;
+FLAMMABILITY[B.TEMP_FOREST]   = 0.55;
+FLAMMABILITY[B.TAIGA]         = 0.45;
+FLAMMABILITY[B.TROPIC_FOREST] = 0.40;
+FLAMMABILITY[B.RAINFOREST]    = 0.15;
+FLAMMABILITY[B.DESERT]        = 0.10;
+
+const CHAR_DURATION   = 80;          // years a burned cell stays charred before recovering
+const FIRE_RGB        = [255, 110, 15];
+const CHAR_RGB        = [40,  35,  28];
+
+const VOLCANO_PROB    = 1 / 800;     // probability of eruption per year
+const VOLCANO_T_AMP   = 0.08;        // max temp depression per eruption
+const VOLCANO_DECAY   = 80;          // years for temp depression to fall to 1/e
+const ERUPTION_RADIUS = 8;           // cell radius of the eruption glow
+const ERUPTION_YEARS  = 12;          // years the eruption glow is visible
+const COOLING_END     = 60;          // years for the vent to cool to near-black char
+const COOLING_RADIUS  = 4;           // cell radius of the cooling-lava zone
+const ASH_EXPAND_RATE = 2;           // cells per year the ash cloud grows
+const ASH_MAX_RADIUS  = 60;          // maximum ash cloud radius in cells
+const ASH_FADE_YEARS  = 200;         // years until ash is fully gone
+const ASH_RGB         = [175, 165, 150];  // pale warm grey — lighter than mountain terrain so deposits read clearly
+
+// Seeded RNG factory — one independent stream per year, keyed to world seed
+function makeRNG(seed) {
+  let s = ((seed | 0) ^ 0x9F2D3B7A) || 1;
+  return () => { s ^= s << 13; s ^= s >> 17; s ^= s << 5; return (s >>> 0) / 4294967296; };
+}
+
+// fireState[i]: 0=normal, >0=burning (years of fuel left), <0=charred (−years until recovery)
+let fireState   = null;    // Int16Array(N), allocated in build()
+let lastSimYear = -1;
+
+// volcanoEvents: array of { eruptYear, ci (flat index), intensity }
+let volcanoEvents      = [];
+let volcanicTempOffset = 0;
+let mountainCells      = [];  // precomputed indices of mountain/snow-peak cells
+
+function updateFire(year, world) {
+  const rng = makeRNG(world.seed ^ year ^ 0xF1235EED);
+  const { moist, elev, seaLv, biomes } = world;
+
+  // Spread from currently burning cells (using state at start of this year)
+  for (let i = 0; i < N; i++) {
+    if (fireState[i] <= 0) continue;
+    const cx = i % W, cy = (i / W) | 0;
+    for (let dy = -1; dy <= 1; dy++) {
+      for (let dx = -1; dx <= 1; dx++) {
+        if (!dx && !dy) continue;
+        const nx = cx + dx, ny = cy + dy;
+        if (nx < 0 || nx >= W || ny < 0 || ny >= H) continue;
+        const ni = ny * W + nx;
+        if (fireState[ni] !== 0 || elev[ni] < seaLv) continue;
+        const fl = FLAMMABILITY[biomes[ni]];
+        if (fl === 0) continue;
+        // Prevailing west→east wind: eastern cells are downwind and more likely to ignite
+        const windF = dx === 1 ? 1.8 : dx === -1 ? 0.4 : 1.0;
+        const vertF = dy !== 0 ? 0.85 : 1.0;
+        if (rng() < 0.30 * fl * (1 - moist[ni]) * windF * vertF) {
+          fireState[ni] = 3 + (rng() * 5 | 0);  // 3–7 years of fuel
+        }
+      }
+    }
+  }
+
+  // Advance all fire states: burning decrements; at 0 transitions to charred; charred recovers toward 0
+  for (let i = 0; i < N; i++) {
+    if      (fireState[i] > 0) { if (--fireState[i] === 0) fireState[i] = -CHAR_DURATION; }
+    else if (fireState[i] < 0) { fireState[i]++; }
+  }
+
+  // Random ignitions — a handful of attempts each year
+  for (let k = 0; k < 5; k++) {
+    const i = rng() * N | 0;
+    if (fireState[i] !== 0 || elev[i] < seaLv) continue;
+    const fl = FLAMMABILITY[biomes[i]];
+    if (fl > 0 && rng() < 0.15 * fl * (1 - moist[i])) {
+      fireState[i] = 3 + (rng() * 5 | 0);
+    }
+  }
+}
+
+function updateVolcano(year, world) {
+  const rng = makeRNG(world.seed ^ year ^ 0xA3C43100);
+  // Possibly trigger a new eruption at a random mountain cell
+  if (mountainCells.length > 0 && rng() < VOLCANO_PROB) {
+    volcanoEvents.push({
+      eruptYear: year,
+      ci: mountainCells[rng() * mountainCells.length | 0],
+      intensity: 0.5 + rng() * 0.5,
+    });
+  }
+  // Accumulate temperature depression from all active eruptions (exponential decay)
+  volcanicTempOffset = 0;
+  for (const ev of volcanoEvents) {
+    volcanicTempOffset -= ev.intensity * VOLCANO_T_AMP * Math.exp(-(year - ev.eruptYear) / VOLCANO_DECAY);
+  }
+  // Remove events whose ash has fully cleared
+  volcanoEvents = volcanoEvents.filter(ev => year - ev.eruptYear < ASH_FADE_YEARS + 50);
 }
 
 // ── Rendering ──────────────────────────────────────────────────────────────
@@ -289,7 +571,7 @@ function render(world) {
     for (let cx = 0; cx < W; cx++) {
       const i  = cy * W + cx;
       const bm = biomes[i];
-      let lr = BGR[bm][0], lg = BGR[bm][1], lb = BGR[bm][2];
+      let lr = sr[i] | 0, lg = sg[i] | 0, lb = sb[i] | 0;
 
       if (elev[i] >= seaLv && bm !== B.RIVER) {
         // Hillshading — light from upper-left
@@ -324,24 +606,269 @@ function render(world) {
   ctx.putImageData(imgData, 0, 0);
 }
 
+// ── Animation loop ─────────────────────────────────────────────────────────
+const VALID_SPEEDS = [1, 10, 100, 1000];
+
+let currentWorld  = null;
+let animId        = null;
+let animStartTime = null;  // rAF timestamp when the current play-segment began
+let pausedAt      = 0;     // total simulated seconds accumulated before the current segment
+let lastTimestamp = 0;
+let paused        = false;
+let speed         = 1;     // simulation speed multiplier
+
+const yearDisplayEl = document.getElementById('yearDisplay');
+const pauseBtn      = document.getElementById('pauseBtn');
+const speedBtns     = document.querySelectorAll('.speed-btn');
+const mSeasonDot    = document.getElementById('mSeasonDot');
+const mDriftDot     = document.getElementById('mDriftDot');
+const mGlacialDot   = document.getElementById('mGlacialDot');
+
+// Update the three climate cycle meters.
+// Each phase is in [-1, +1]: -1 = peak cold/winter, 0 = neutral, +1 = peak warm/summer.
+function updateMeters(sPh, dPh, gPh) {
+  const pct = p => `${((p + 1) * 50).toFixed(1)}%`;
+  const col = p => {
+    // Cold end: icy blue-white. Neutral: blue-grey. Warm end: amber.
+    const [r, g, b] = p < 0
+      ? [lerp(100, 180, -p)|0, lerp(110, 210, -p)|0, lerp(155, 240, -p)|0]
+      : [lerp(100, 205,  p)|0, lerp(110, 155,  p)|0, lerp(155,  55,  p)|0];
+    return `rgb(${r},${g},${b})`;
+  };
+  mSeasonDot.style.left        = pct(sPh);
+  mDriftDot.style.left         = pct(dPh);
+  mGlacialDot.style.left       = pct(gPh);
+  mSeasonDot.style.background  = col(sPh);
+  mDriftDot.style.background   = col(dPh);
+  mGlacialDot.style.background = col(gPh);
+}
+
+function flushSegment() {
+  // Commit the current real-time segment into pausedAt before changing speed or pausing
+  if (!paused && animStartTime !== null) {
+    pausedAt     += (lastTimestamp - animStartTime) / 1000 * speed;
+    animStartTime = null;
+  }
+}
+
+function updateSpeedButtons() {
+  speedBtns.forEach(btn => {
+    btn.classList.toggle('active', Number(btn.dataset.speed) === speed);
+  });
+}
+
+function updateMeterVisibility() {
+  mSeasonDot.style.opacity = speed >= 10   ? '0' : '1';
+  mDriftDot.style.opacity  = speed >= 1000 ? '0' : '1';
+}
+
+function setSpeed(s) {
+  flushSegment();
+  speed = s;
+  updateSpeedButtons();
+  updateMeterVisibility();
+  const url = new URL(location.href);
+  url.searchParams.set('speed', speed);
+  history.replaceState(null, '', url);
+}
+
+function tick(timestamp) {
+  const dtMs    = lastTimestamp > 0 ? timestamp - lastTimestamp : 0;
+  lastTimestamp = timestamp;
+  animId = requestAnimationFrame(tick);
+
+  if (paused || !currentWorld) return;
+
+  if (animStartTime === null) animStartTime = timestamp;
+  const elapsed  = pausedAt + (timestamp - animStartTime) / 1000 * speed;
+  const yearFrac = elapsed % 1;
+  const year     = Math.floor(elapsed);
+
+  yearDisplayEl.textContent = year.toLocaleString();
+
+  // Compute raw phases in [-1, +1] for simulation and meters
+  const seasonPhase    = Math.sin(yearFrac * Math.PI * 2);
+  const driftPhase     = Math.sin(elapsed / DRIFT_PERIOD * Math.PI * 2);
+  // Glacial phase: +1 = peak interglacial (warm, high sea), −1 = peak glacial (cold, low sea)
+  const glacialPhase   = Math.sin(elapsed / GLACIAL_PERIOD * Math.PI * 2);
+  const driftOffset    = DRIFT_AMP * driftPhase;
+  const glacialTempOff = GLACIAL_TEMP_AMP * glacialPhase;
+  const glacialSeaLv   = Math.max(0, Math.min(1, currentWorld.seaLv + GLACIAL_SEA_AMP * glacialPhase));
+  const animBiomes     = simulateSeason(currentWorld, yearFrac, driftOffset + volcanicTempOffset, glacialTempOff, glacialSeaLv);
+  updateMeters(seasonPhase, driftPhase, glacialPhase);
+
+  // Advance discrete annual simulation (fire spread, volcanic events).
+  // Capped at 50 steps per frame to guard against tab-backgrounding jumps.
+  if (lastSimYear < 0) lastSimYear = year;
+  if (year > lastSimYear) {
+    const yearsElapsed = year - lastSimYear;
+    const steps  = Math.min(yearsElapsed, 50);
+    const stride = Math.max(1, Math.ceil(yearsElapsed / steps));
+    for (let s = 0; s < steps; s++) {
+      const sy = lastSimYear + 1 + s * stride;
+      if (sy <= year) { updateFire(sy, currentWorld); updateVolcano(sy, currentWorld); }
+    }
+    lastSimYear = year;
+  }
+
+  // Blend smooth colours toward targets.
+  // Burning cells snap quickly; charred and normal cells use the standard rate.
+  // Volcano ash and eruption glow are applied as overlays on top of the biome colour.
+  const alpha     = Math.min(1, dtMs / 1000 * TRANSITION_RATE);
+  const fastAlpha = Math.min(1, dtMs / 1000 * 12);
+  const seasonOffset = SEASON_AMP * seasonPhase;
+  for (let cy = 0; cy < H; cy++) {
+    const signedLat = (0.5 - cy / (H - 1)) * 2;
+    const tShift = seasonOffset * signedLat + driftOffset + glacialTempOff * Math.abs(signedLat);
+    for (let cx = 0; cx < W; cx++) {
+      const i = cy * W + cx;
+      let tr, tg, tb, useAlpha = alpha;
+
+      if (animBiomes[i] === B.RIVER) {
+        [tr, tg, tb] = BGR[B.RIVER];
+      } else if (fireState[i] > 0) {
+        // Burning — snap to fire colour immediately
+        [tr, tg, tb] = FIRE_RGB; useAlpha = fastAlpha;
+      } else if (fireState[i] < 0) {
+        // Charred — blend from ash back toward biome colour as cell recovers
+        const f = -fireState[i] / CHAR_DURATION;  // 1 = just burned, 0 = fully recovered
+        const tAdj = Math.max(0, Math.min(1, currentWorld.temp[i] + tShift));
+        const sc = softBiomeColor(currentWorld.elev[i], tAdj, currentWorld.moist[i], glacialSeaLv, currentWorld.mountLv);
+        tr = CHAR_RGB[0] + (sc[0] - CHAR_RGB[0]) * (1 - f);
+        tg = CHAR_RGB[1] + (sc[1] - CHAR_RGB[1]) * (1 - f);
+        tb = CHAR_RGB[2] + (sc[2] - CHAR_RGB[2]) * (1 - f);
+      } else {
+        const tAdj = Math.max(0, Math.min(1, currentWorld.temp[i] + tShift));
+        [tr, tg, tb] = softBiomeColor(currentWorld.elev[i], tAdj, currentWorld.moist[i], glacialSeaLv, currentWorld.mountLv);
+      }
+
+      // Volcano visual lifecycle — three phases, all force-setting sr/sg/sb so
+      // the full arc is visible at any simulation speed.
+      for (const ev of volcanoEvents) {
+        const evx = ev.ci % W, evy = (ev.ci / W) | 0;
+        const dx = cx - evx, dy = cy - evy;
+        const dist2 = dx * dx + dy * dy;
+        const age = year - ev.eruptYear;
+        const ashRadius = Math.min(ASH_MAX_RADIUS, age * ASH_EXPAND_RATE + 4);
+        // Quick reject: outside both the eruption radius and the ash cloud
+        const maxR = Math.max(ERUPTION_RADIUS, ashRadius);
+        if (dist2 > maxR * maxR) continue;
+        const dist = Math.sqrt(dist2);
+
+        // Phase 1 — eruption glow: bright orange-white flash at and around the vent
+        if (age < ERUPTION_YEARS && dist < ERUPTION_RADIUS) {
+          const f = (1 - dist / ERUPTION_RADIUS) * (1 - age / ERUPTION_YEARS) * ev.intensity;
+          tr = Math.min(255, tr + 220 * f);
+          tg = Math.min(255, tg + 100 * f);
+          tb = Math.min(255, tb +  20 * f);
+          sr[i] = tr; sg[i] = tg; sb[i] = tb;
+        }
+
+        // Phase 2 — cooling lava: vent transitions from dark orange → near-black char
+        if (age >= ERUPTION_YEARS && age < COOLING_END && dist < COOLING_RADIUS) {
+          const cf = (age - ERUPTION_YEARS) / (COOLING_END - ERUPTION_YEARS);
+          const cs = Math.max(0, 1 - dist / COOLING_RADIUS) * ev.intensity;
+          tr += ((180 - 160 * cf) - tr) * cs;
+          tg += (( 50 -  40 * cf) - tg) * cs;
+          tb += (5 - tb) * cs;
+          if (cs > 0.3) { sr[i] = tr; sg[i] = tg; sb[i] = tb; }
+        }
+
+        // Phase 3 — ash cloud: pale warm-grey deposits expanding outward and fading.
+        // Lighter than mountain terrain so the fallout zone reads clearly.
+        if (dist < ashRadius) {
+          const ashFade = Math.max(0, 1 - age / ASH_FADE_YEARS);
+          const ashStr  = Math.pow(1 - dist / ashRadius, 1.5) * ashFade * ev.intensity;
+          if (ashStr > 0.02) {
+            tr += (ASH_RGB[0] - tr) * ashStr;
+            tg += (ASH_RGB[1] - tg) * ashStr;
+            tb += (ASH_RGB[2] - tb) * ashStr;
+            if (ashStr > 0.35) { sr[i] = tr; sg[i] = tg; sb[i] = tb; }
+          }
+        }
+      }
+
+      sr[i] += (tr - sr[i]) * useAlpha;
+      sg[i] += (tg - sg[i]) * useAlpha;
+      sb[i] += (tb - sb[i]) * useAlpha;
+    }
+  }
+
+  render({ biomes: animBiomes, elev: currentWorld.elev, seaLv: glacialSeaLv });
+}
+
+pauseBtn.addEventListener('click', () => {
+  paused = !paused;
+  if (paused) {
+    flushSegment();
+    pauseBtn.textContent = '▶ Play';
+  } else {
+    pauseBtn.textContent = '⏸ Pause';
+  }
+});
+
+speedBtns.forEach(btn => {
+  btn.addEventListener('click', () => setSpeed(Number(btn.dataset.speed)));
+});
+
 // ── UI ─────────────────────────────────────────────────────────────────────
 function build(seed) {
   document.getElementById('seedInput').value = seed;
   const url = new URL(location.href);
   url.searchParams.set('seed', seed);
   history.replaceState(null, '', url);
-  render(generate(seed));
+
+  currentWorld  = generate(seed);
+  pausedAt      = 0;
+  animStartTime = null;
+  lastTimestamp = 0;  // reset dt so first animated frame has no stale delta
+  yearDisplayEl.textContent = '0';
+  updateMeters(0, 0, 0);
+
+  // Reset fire and volcano state for the new world
+  fireState = new Int16Array(N);
+  volcanoEvents = [];
+  volcanicTempOffset = 0;
+  lastSimYear = -1;
+  mountainCells = [];
+  for (let i = 0; i < N; i++) {
+    if (currentWorld.biomes[i] === B.MOUNTAIN || currentWorld.biomes[i] === B.SNOW_PEAK) mountainCells.push(i);
+  }
+
+  // Snap smooth colours to the new world's base soft colours
+  const { biomes, elev, temp, moist, seaLv, mountLv } = currentWorld;
+  for (let i = 0; i < N; i++) {
+    if (biomes[i] === B.RIVER) {
+      sr[i] = BGR[B.RIVER][0]; sg[i] = BGR[B.RIVER][1]; sb[i] = BGR[B.RIVER][2];
+    } else {
+      const [r, g, b] = softBiomeColor(elev[i], temp[i], moist[i], seaLv, mountLv);
+      sr[i] = r; sg[i] = g; sb[i] = b;
+    }
+  }
+
+  // Start paused — press Play to begin the simulation
+  paused = true;
+  pauseBtn.textContent = '▶ Play';
+
+  render({ biomes: currentWorld.biomes, elev: currentWorld.elev, seaLv: currentWorld.seaLv });
 }
 
 document.getElementById('btn').addEventListener('click', () => {
-  build(1 + Math.floor(Math.random() * 99998));
+  build(1 + Math.floor(Math.random() * 9999999999));
 });
 document.getElementById('seedInput').addEventListener('change', e => {
-  build(Math.max(1, Math.min(99999, parseInt(e.target.value) || 1)));
+  build(Math.max(1, Math.min(9999999999, parseInt(e.target.value) || 1)));
 });
 
-const urlSeed = parseInt(new URLSearchParams(location.search).get('seed'));
-build(urlSeed || (1 + Math.floor(Math.random() * 99998)));
+// Start the animation loop, then generate the initial world
+const params   = new URLSearchParams(location.search);
+const urlSeed  = parseInt(params.get('seed'));
+const urlSpeed = parseInt(params.get('speed'));
+if (VALID_SPEEDS.includes(urlSpeed)) speed = urlSpeed;
+updateSpeedButtons();
+updateMeterVisibility();
+requestAnimationFrame(tick);
+build(urlSeed || (1 + Math.floor(Math.random() * 9999999999)));
 </script>
 </body>
 </html>
