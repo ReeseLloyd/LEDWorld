@@ -1,6 +1,6 @@
 # LEDWorld
 
-**Version 1.8**
+**Version 1.9**
 
 LEDWorld is a single-file, self-contained HTML application that procedurally generates planet-scale world maps rendered as glowing LED dot-matrix displays. Every world is deterministic — any world can be exactly reproduced from its seed. No server, no dependencies, no installation required.
 
@@ -78,6 +78,8 @@ Layered on top of the seasonal cycle is a long-term **climate drift**: a slow si
 
 Beneath both of these is a deep-time **glacial cycle** with a 2,000-year period. Like seasons, its temperature effect is latitude-weighted — strongest at the poles and zero at the equator — so ice sheets visibly advance from both poles toward mid-latitudes during cold phases and retreat during warm interglacials. Sea level shifts in phase with global temperature: warm interglacials flood low-lying coastlines while glacial maxima expose continental shelves. The sea level shift is ±0.020 normalised elevation units, producing visible coastline changes best observed at ×100 or higher speed.
 
+**Wildfires** ignite and spread through flammable land, following the current climate and coastline: ice, rivers and flooded land do not burn, while newly exposed or warmed land can. Rare **volcanic eruptions** (about one per 800 years on average) spread ash and cool the whole planet for decades, visibly shifting biomes. Every simulated year is computed, so the same seed gives the same fire and eruption history at any speed. If the browser cannot keep up, or the tab is hidden, the clock slows or waits rather than skipping years.
+
 ### URL Parameters
 
 | Parameter | Description |
@@ -154,6 +156,7 @@ The generation pipeline already separates temperature and moisture into independ
 
 | Version | Changes |
 |---|---|
+| **1.9** | Simulation fixes: eruptions no longer cluster or go missing (properly mixed per-year random streams); volcanic winter now visible; fire follows current climate and sea level; no years skipped on large time jumps. Maps are unchanged, but fire and eruption histories differ from v1.8 |
 | **1.8** | Redesign volcano lifecycle: three distinct phases (eruption glow → cooling lava → ash cloud), all force-setting colours to be visible at any speed; ash is pale warm grey (lighter than mountain terrain); fix clipping bug that limited glow to 4-cell radius; probability 1/500→1/800; add COOLING_END and COOLING_RADIUS constants |
 | **1.7** | Fix volcanism: seed stored on world object so eruptions are world-specific; eruption glow force-set to bypass smooth blending (was invisible at high speed); radius 5→8 cells, duration 5→12 years, probability 1/800→1/500 |
 | **1.6** | Wildfire and volcanism: CA fire spread through flammable biomes with wind bias and charred recovery; rare volcanic eruptions with expanding ash cloud and volcanic winter temperature depression |

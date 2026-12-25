@@ -2,7 +2,7 @@
 <html lang="en"><head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>LEDWorld v1.8</title>
+<title>LEDWorld v1.9</title>
 <style>
 * { margin: 0; padding: 0; box-sizing: border-box; }
 body {
@@ -305,7 +305,15 @@ function generate(seed) {
   const { rivers, flow } = buildRivers(elev, seaLv);
   for (let i = 0; i < N; i++) if (rivers[i]) biomes[i] = B.RIVER;
 
-  return { seed, biomes, elev, seaLv, mountLv, temp, moist, rivers, flow };
+  // Rivers plus their full downstream course across the seabed. Any of these cells
+  // that is above the current sea level is a river (matches simulateSeason).
+  const riverCourse = Uint8Array.from(rivers);
+  for (let i = 0; i < N; i++) {
+    if (!rivers[i]) continue;
+    for (let k = flow[i]; k >= 0 && elev[k] < seaLv && !riverCourse[k]; k = flow[k]) riverCourse[k] = 1;
+  }
+
+  return { seed, biomes, elev, seaLv, mountLv, temp, moist, rivers, flow, riverCourse };
 }
 
 // ── Soft biome colour ─────────────────────────────────────────────────────
@@ -369,6 +377,20 @@ const DRIFT_PERIOD = 300;
 const GLACIAL_PERIOD   = 2000;   // years per full glacial cycle
 const GLACIAL_TEMP_AMP = 0.12;   // max temperature depression at poles
 const GLACIAL_SEA_AMP  = 0.050;  // sea level shift (normalised elevation units)
+
+// Drift and glacial state at a point in simulated time. Shared by the renderer and
+// the annual fire step so both always see the same climate.
+function climateAt(elapsed, world) {
+  const driftPhase   = Math.sin(elapsed / DRIFT_PERIOD * Math.PI * 2);
+  // +1 = peak interglacial (warm, high sea), −1 = peak glacial (cold, low sea)
+  const glacialPhase = Math.sin(elapsed / GLACIAL_PERIOD * Math.PI * 2);
+  return {
+    driftPhase, glacialPhase,
+    driftOffset:    DRIFT_AMP * driftPhase,
+    glacialTempOff: GLACIAL_TEMP_AMP * glacialPhase,
+    seaLv: Math.max(0, Math.min(1, world.seaLv + GLACIAL_SEA_AMP * glacialPhase)),
+  };
+}
 
 // Pre-allocated buffer — avoids per-frame allocation and GC pressure
 const animBiomesBuffer = new Uint8Array(N);
@@ -464,15 +486,22 @@ const ASH_MAX_RADIUS  = 60;          // maximum ash cloud radius in cells
 const ASH_FADE_YEARS  = 200;         // years until ash is fully gone
 const ASH_RGB         = [175, 165, 150];  // pale warm grey — lighter than mountain terrain so deposits read clearly
 
-// Seeded RNG factory — one independent stream per year, keyed to world seed
-function makeRNG(seed) {
-  let s = ((seed | 0) ^ 0x9F2D3B7A) || 1;
+// Seeded RNG factory — one independent stream per (world seed, year, salt).
+// The inputs are hashed so that neighbouring years give unrelated streams; plain
+// XOR left xorshift's first draw nearly identical from one year to the next.
+function makeRNG(seed, year, salt) {
+  const mix = h => {
+    h = Math.imul(h ^ (h >>> 16), 0x85EBCA6B);
+    h = Math.imul(h ^ (h >>> 13), 0xC2B2AE35);
+    return h ^ (h >>> 16);
+  };
+  let s = mix(mix(mix(seed | 0) ^ year) ^ salt) || 1;
   return () => { s ^= s << 13; s ^= s >> 17; s ^= s << 5; return (s >>> 0) / 4294967296; };
 }
 
 // fireState[i]: 0=normal, >0=burning (years of fuel left), <0=charred (−years until recovery)
 let fireState   = null;    // Int16Array(N), allocated in build()
-let lastSimYear = -1;
+let lastSimYear = 0;       // last year the annual simulation has completed
 
 // volcanoEvents: array of { eruptYear, ci (flat index), intensity }
 let volcanoEvents      = [];
@@ -480,8 +509,17 @@ let volcanicTempOffset = 0;
 let mountainCells      = [];  // precomputed indices of mountain/snow-peak cells
 
 function updateFire(year, world) {
-  const rng = makeRNG(world.seed ^ year ^ 0xF1235EED);
-  const { moist, elev, seaLv, biomes } = world;
+  const rng = makeRNG(world.seed, year, 0xF1235EED);
+  const { temp, moist, elev, mountLv, riverCourse } = world;
+  const { driftOffset, glacialTempOff, seaLv } = climateAt(year, world);
+
+  // Flammability under this year's climate and sea level (annual mean, no season)
+  const flammability = i => {
+    if (elev[i] < seaLv || riverCourse[i]) return 0;
+    const absLat = Math.abs(0.5 - ((i / W) | 0) / (H - 1)) * 2;
+    const t = temp[i] + driftOffset + volcanicTempOffset + glacialTempOff * absLat;
+    return FLAMMABILITY[classifyBiome(elev[i], Math.max(0, Math.min(1, t)), moist[i], seaLv, mountLv)];
+  };
 
   // Spread from currently burning cells (using state at start of this year)
   for (let i = 0; i < N; i++) {
@@ -493,8 +531,8 @@ function updateFire(year, world) {
         const nx = cx + dx, ny = cy + dy;
         if (nx < 0 || nx >= W || ny < 0 || ny >= H) continue;
         const ni = ny * W + nx;
-        if (fireState[ni] !== 0 || elev[ni] < seaLv) continue;
-        const fl = FLAMMABILITY[biomes[ni]];
+        if (fireState[ni] !== 0) continue;
+        const fl = flammability(ni);
         if (fl === 0) continue;
         // Prevailing west→east wind: eastern cells are downwind and more likely to ignite
         const windF = dx === 1 ? 1.8 : dx === -1 ? 0.4 : 1.0;
@@ -507,16 +545,18 @@ function updateFire(year, world) {
   }
 
   // Advance all fire states: burning decrements; at 0 transitions to charred; charred recovers toward 0
+  // Cells flooded by rising seas lose any fire or char.
   for (let i = 0; i < N; i++) {
-    if      (fireState[i] > 0) { if (--fireState[i] === 0) fireState[i] = -CHAR_DURATION; }
+    if      (elev[i] < seaLv)  { fireState[i] = 0; }
+    else if (fireState[i] > 0) { if (--fireState[i] === 0) fireState[i] = -CHAR_DURATION; }
     else if (fireState[i] < 0) { fireState[i]++; }
   }
 
   // Random ignitions — a handful of attempts each year
   for (let k = 0; k < 5; k++) {
     const i = rng() * N | 0;
-    if (fireState[i] !== 0 || elev[i] < seaLv) continue;
-    const fl = FLAMMABILITY[biomes[i]];
+    if (fireState[i] !== 0) continue;
+    const fl = flammability(i);
     if (fl > 0 && rng() < 0.15 * fl * (1 - moist[i])) {
       fireState[i] = 3 + (rng() * 5 | 0);
     }
@@ -524,7 +564,7 @@ function updateFire(year, world) {
 }
 
 function updateVolcano(year, world) {
-  const rng = makeRNG(world.seed ^ year ^ 0xA3C43100);
+  const rng = makeRNG(world.seed, year, 0xA3C43100);
   // Possibly trigger a new eruption at a random mountain cell
   if (mountainCells.length > 0 && rng() < VOLCANO_PROB) {
     volcanoEvents.push({
@@ -614,6 +654,9 @@ let animId        = null;
 let animStartTime = null;  // rAF timestamp when the current play-segment began
 let pausedAt      = 0;     // total simulated seconds accumulated before the current segment
 let lastTimestamp = 0;
+// Most simulated years one frame may advance. Every year is always simulated, so if
+// the browser falls behind (hidden tab, slow device) the clock waits instead of skipping.
+const MAX_YEARS_PER_FRAME = 50;
 let paused        = false;
 let speed         = 1;     // simulation speed multiplier
 
@@ -680,36 +723,28 @@ function tick(timestamp) {
   if (paused || !currentWorld) return;
 
   if (animStartTime === null) animStartTime = timestamp;
-  const elapsed  = pausedAt + (timestamp - animStartTime) / 1000 * speed;
+  let elapsed    = pausedAt + (timestamp - animStartTime) / 1000 * speed;
+  const excess   = elapsed - (lastSimYear + MAX_YEARS_PER_FRAME);
+  if (excess > 0) { pausedAt -= excess; elapsed -= excess; }
   const yearFrac = elapsed % 1;
   const year     = Math.floor(elapsed);
 
   yearDisplayEl.textContent = year.toLocaleString();
 
+  // Advance the discrete annual simulation, one step for every year. Volcanoes go
+  // first so fire sees the same year's volcanic cooling.
+  while (lastSimYear < year) {
+    lastSimYear++;
+    updateVolcano(lastSimYear, currentWorld);
+    updateFire(lastSimYear, currentWorld);
+  }
+
   // Compute raw phases in [-1, +1] for simulation and meters
   const seasonPhase    = Math.sin(yearFrac * Math.PI * 2);
-  const driftPhase     = Math.sin(elapsed / DRIFT_PERIOD * Math.PI * 2);
-  // Glacial phase: +1 = peak interglacial (warm, high sea), −1 = peak glacial (cold, low sea)
-  const glacialPhase   = Math.sin(elapsed / GLACIAL_PERIOD * Math.PI * 2);
-  const driftOffset    = DRIFT_AMP * driftPhase;
-  const glacialTempOff = GLACIAL_TEMP_AMP * glacialPhase;
-  const glacialSeaLv   = Math.max(0, Math.min(1, currentWorld.seaLv + GLACIAL_SEA_AMP * glacialPhase));
-  const animBiomes     = simulateSeason(currentWorld, yearFrac, driftOffset + volcanicTempOffset, glacialTempOff, glacialSeaLv);
+  const { driftPhase, glacialPhase, driftOffset, glacialTempOff, seaLv: glacialSeaLv } = climateAt(elapsed, currentWorld);
+  const globalOffset   = driftOffset + volcanicTempOffset;
+  const animBiomes     = simulateSeason(currentWorld, yearFrac, globalOffset, glacialTempOff, glacialSeaLv);
   updateMeters(seasonPhase, driftPhase, glacialPhase);
-
-  // Advance discrete annual simulation (fire spread, volcanic events).
-  // Capped at 50 steps per frame to guard against tab-backgrounding jumps.
-  if (lastSimYear < 0) lastSimYear = year;
-  if (year > lastSimYear) {
-    const yearsElapsed = year - lastSimYear;
-    const steps  = Math.min(yearsElapsed, 50);
-    const stride = Math.max(1, Math.ceil(yearsElapsed / steps));
-    for (let s = 0; s < steps; s++) {
-      const sy = lastSimYear + 1 + s * stride;
-      if (sy <= year) { updateFire(sy, currentWorld); updateVolcano(sy, currentWorld); }
-    }
-    lastSimYear = year;
-  }
 
   // Blend smooth colours toward targets.
   // Burning cells snap quickly; charred and normal cells use the standard rate.
@@ -719,7 +754,7 @@ function tick(timestamp) {
   const seasonOffset = SEASON_AMP * seasonPhase;
   for (let cy = 0; cy < H; cy++) {
     const signedLat = (0.5 - cy / (H - 1)) * 2;
-    const tShift = seasonOffset * signedLat + driftOffset + glacialTempOff * Math.abs(signedLat);
+    const tShift = seasonOffset * signedLat + globalOffset + glacialTempOff * Math.abs(signedLat);
     for (let cx = 0; cx < W; cx++) {
       const i = cy * W + cx;
       let tr, tg, tb, useAlpha = alpha;
@@ -829,7 +864,7 @@ function build(seed) {
   fireState = new Int16Array(N);
   volcanoEvents = [];
   volcanicTempOffset = 0;
-  lastSimYear = -1;
+  lastSimYear = 0;
   mountainCells = [];
   for (let i = 0; i < N; i++) {
     if (currentWorld.biomes[i] === B.MOUNTAIN || currentWorld.biomes[i] === B.SNOW_PEAK) mountainCells.push(i);
