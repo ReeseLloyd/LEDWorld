@@ -2,7 +2,7 @@
 <html lang="en"><head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>LEDWorld v1.9</title>
+<title>LEDWorld v2.0</title>
 <style>
 * { margin: 0; padding: 0; box-sizing: border-box; }
 body {
@@ -81,6 +81,10 @@ button.active { background: #111320; color: #8899cc; border-color: #353858; }
   <div class="meter">
     <div class="meter-track"><div class="meter-dot" id="mGlacialDot"></div></div>
     <span class="meter-label">GLACIAL · 2000YR</span>
+  </div>
+  <div class="meter">
+    <div class="meter-track"><div class="meter-dot" id="mRainDot"></div></div>
+    <span class="meter-label">RAIN · 900YR</span>
   </div>
 </div>
 
@@ -274,14 +278,17 @@ function generate(seed) {
   }
 
   // 4. Moisture — noise variation + latitude bands − rain shadow
-  const moist = new Float32Array(N);
+  // moistRaw keeps the unclamped value so the simulation can shift it cleanly
+  const moistRaw = new Float32Array(N);
+  const moist    = new Float32Array(N);
   for (let y = 0; y < H; y++) {
     const lat  = Math.abs(y / (H - 1) - 0.5) * 2;   // 0=equator, 1=pole
     const latM = latMoisture(lat);
     for (let x = 0; x < W; x++) {
       const i  = y * W + x;
       const nm = n3.fbm(x * 0.020, y * 0.020, 5) * 0.5 + 0.5;
-      moist[i] = Math.max(0, Math.min(1, nm * 0.45 + latM * 0.55 - shadow[i] * 0.6));
+      moistRaw[i] = nm * 0.45 + latM * 0.55 - shadow[i] * 0.6;
+      moist[i]    = Math.max(0, Math.min(1, moistRaw[i]));
     }
   }
 
@@ -313,7 +320,14 @@ function generate(seed) {
     for (let k = flow[i]; k >= 0 && elev[k] < seaLv && !riverCourse[k]; k = flow[k]) riverCourse[k] = 1;
   }
 
-  return { seed, biomes, elev, seaLv, mountLv, temp, moist, rivers, flow, riverCourse };
+  // Uneven starting fuel, so a new world's first fires do not all come at once
+  const n4 = new Noise(seed ^ 0x2C1B3C6D);
+  const fuel0 = new Float32Array(N);
+  for (let y = 0; y < H; y++)
+    for (let x = 0; x < W; x++)
+      fuel0[y * W + x] = Math.max(0, Math.min(1, 0.5 + n4.fbm(x * 0.03, y * 0.03, 3)));
+
+  return { seed, biomes, elev, seaLv, mountLv, temp, moist, moistRaw, fuel0, rivers, flow, riverCourse };
 }
 
 // ── Soft biome colour ─────────────────────────────────────────────────────
@@ -378,7 +392,14 @@ const GLACIAL_PERIOD   = 2000;   // years per full glacial cycle
 const GLACIAL_TEMP_AMP = 0.12;   // max temperature depression at poles
 const GLACIAL_SEA_AMP  = 0.050;  // sea level shift (normalised elevation units)
 
-// Drift and glacial state at a point in simulated time. Shared by the renderer and
+// Rain belts: the latitude moisture bands slide north and south, and the subtropics
+// swing between arid (deserts) and green. Both are zero at year 0.
+const BELT_PERIOD    = 1300;  // years per full north-south sweep
+const BELT_AMP       = 0.10;  // max shift, in signed-latitude units
+const ARIDITY_PERIOD = 900;   // years per dry/green cycle
+const ARIDITY_AMP    = 0.22;  // max subtropical moisture change
+
+// Climate state at a point in simulated time. Shared by the renderer and
 // the annual fire step so both always see the same climate.
 function climateAt(elapsed, world) {
   const driftPhase   = Math.sin(elapsed / DRIFT_PERIOD * Math.PI * 2);
@@ -386,6 +407,8 @@ function climateAt(elapsed, world) {
   const glacialPhase = Math.sin(elapsed / GLACIAL_PERIOD * Math.PI * 2);
   return {
     driftPhase, glacialPhase,
+    aridPhase:      Math.sin(elapsed / ARIDITY_PERIOD * Math.PI * 2),  // +1 = driest
+    beltShift:      BELT_AMP * Math.sin(elapsed / BELT_PERIOD * Math.PI * 2),  // + = north
     driftOffset:    DRIFT_AMP * driftPhase,
     glacialTempOff: GLACIAL_TEMP_AMP * glacialPhase,
     seaLv: Math.max(0, Math.min(1, world.seaLv + GLACIAL_SEA_AMP * glacialPhase)),
@@ -416,7 +439,7 @@ const sb = new Float32Array(N);  // blue
 //                    may differ from world.seaLv during glacial cycles.
 // Returns animBiomesBuffer (mutated in place) with adjusted biomes.
 function simulateSeason(world, yearFrac, globalTempOffset = 0, glacialTempOffset = 0, dynamicSeaLv = null) {
-  const { temp, moist, elev, seaLv: baseSeaLv, mountLv, rivers, flow } = world;
+  const { temp, elev, seaLv: baseSeaLv, mountLv, rivers, flow } = world;
   const seaLv = dynamicSeaLv !== null ? dynamicSeaLv : baseSeaLv;
 
   // seasonOffset > 0 = northern summer (north warmer, south cooler)
@@ -432,7 +455,7 @@ function simulateSeason(world, yearFrac, globalTempOffset = 0, glacialTempOffset
     for (let x = 0; x < W; x++) {
       const i = y * W + x;
       const t = Math.max(0, Math.min(1, temp[i] + tShift));
-      animBiomesBuffer[i] = classifyBiome(elev[i], t, moist[i], seaLv, mountLv);
+      animBiomesBuffer[i] = classifyBiome(elev[i], t, vegMoist[i], seaLv, mountLv);
     }
   }
 
@@ -458,7 +481,7 @@ function simulateSeason(world, yearFrac, globalTempOffset = 0, glacialTempOffset
   return animBiomesBuffer;
 }
 
-// ── Wildfire & Volcanism ───────────────────────────────────────────────────
+// ── Vegetation, Wildfire & Volcanism ───────────────────────────────────────────────────
 // Flammability by biome ID (0 = non-flammable)
 const FLAMMABILITY = new Float32Array(16);
 FLAMMABILITY[B.SAVANNA]       = 0.85;
@@ -470,7 +493,11 @@ FLAMMABILITY[B.TROPIC_FOREST] = 0.40;
 FLAMMABILITY[B.RAINFOREST]    = 0.15;
 FLAMMABILITY[B.DESERT]        = 0.10;
 
-const CHAR_DURATION   = 80;          // years a burned cell stays charred before recovering
+const CHAR_DURATION   = 15;          // years for char to fade into regrowth
+const FIRE_BASE       = 0.30;        // spread chance before fuel, dryness, wind etc.
+const FIRE_ROUNDS     = 3;           // cells a fire front can advance per year
+const IGNITION_TRIES  = 8;           // random strikes per year across the whole map
+const IGNITION_BASE   = 0.30;        // chance scale for a strike to start a fire
 const FIRE_RGB        = [255, 110, 15];
 const CHAR_RGB        = [40,  35,  28];
 
@@ -499,8 +526,10 @@ function makeRNG(seed, year, salt) {
   return () => { s ^= s << 13; s ^= s >> 17; s ^= s << 5; return (s >>> 0) / 4294967296; };
 }
 
-// fireState[i]: 0=normal, >0=burning (years of fuel left), <0=charred (−years until recovery)
+// fireState[i]: 0=normal, >0=burning (years left), <0=charred (−years until char fades)
 let fireState   = null;    // Int16Array(N), allocated in build()
+const burnList  = new Int32Array(N);  // indices of burning cells
+let burnCount   = 0;
 let lastSimYear = 0;       // last year the annual simulation has completed
 
 // volcanoEvents: array of { eruptYear, ci (flat index), intensity }
@@ -508,59 +537,184 @@ let volcanoEvents      = [];
 let volcanicTempOffset = 0;
 let mountainCells      = [];  // precomputed indices of mountain/snow-peak cells
 
+// ── Vegetation ────────────────────────────────────────────────────────────
+// Per biome: how much vegetation it carries (0 = none), the most fuel it can hold,
+// and roughly how many years that fuel takes to build up.
+const VEG_COVER = new Float32Array(16), FUEL_MAX = new Float32Array(16), FUEL_YEARS = new Float32Array(16).fill(100);
+for (const [b, cover, fuelMax, fuelYears] of [
+  [B.TUNDRA,        0.4, 0.15,  80],
+  [B.TAIGA,         1.0, 1.00, 140],
+  [B.TEMP_FOREST,   1.0, 1.00, 120],
+  [B.GRASSLAND,     0.8, 0.70,  45],
+  [B.SHRUBLAND,     0.6, 0.80,  70],
+  [B.DESERT,        0.1, 0.15, 100],
+  [B.SAVANNA,       0.7, 0.70,  45],
+  [B.TROPIC_FOREST, 1.0, 1.00, 100],
+  [B.RAINFOREST,    1.0, 1.00, 120],
+]) { VEG_COVER[b] = cover; FUEL_MAX[b] = fuelMax; FUEL_YEARS[b] = fuelYears; }
+
+const VEG_REFRESH = 10;   // years between climate refreshes of the vegetation targets
+const VEG_LAG     = 40;   // years for vegetation to catch up with a change in rainfall
+const GROW_FAST   = 60;   // years to maturity in warm, wet land
+const GROW_SLOW   = 250;  // years to maturity in cold or dry land
+
+const stage      = new Float32Array(N);  // 0 = bare ground, 1 = mature vegetation
+const fuel       = new Float32Array(N);  // 0–1
+const vegMoist   = new Float32Array(N);  // rainfall the vegetation is adapted to (lags the climate)
+const vegCover   = new Float32Array(N);  // VEG_COVER of the current biome
+const growRate   = new Float32Array(N);  // stage gained per year
+const fuelTarget = new Float32Array(N);
+const fuelRate   = new Float32Array(N);
+const rainOffset = new Float32Array(H);  // current moisture change per row
+let   vegCells   = [];                   // cells that can ever carry vegetation
+
+function updateRain(year, world) {
+  const { beltShift, aridPhase } = climateAt(year, world);
+  for (let y = 0; y < H; y++) {
+    const signedLat = (0.5 - y / (H - 1)) * 2;
+    const lat = Math.min(1, Math.abs(signedLat - beltShift));
+    const subtropic = Math.max(0, 1 - Math.abs(lat - 0.30) / 0.25);
+    rainOffset[y] = 0.55 * (latMoisture(lat) - latMoisture(Math.abs(signedLat)))
+                  - ARIDITY_AMP * aridPhase * subtropic;
+  }
+}
+
+// Current rainfall at a cell (vegMoist follows this with a lag)
+const moistureNow = (i, world) => Math.max(0, Math.min(1, world.moistRaw[i] + rainOffset[(i / W) | 0]));
+
+// Annual-mean temperature at a cell, including volcanic cooling
+const tempNow = (i, world, cl) => Math.max(0, Math.min(1, world.temp[i] + cl.driftOffset + volcanicTempOffset
+  + cl.glacialTempOff * Math.abs(0.5 - ((i / W) | 0) / (H - 1)) * 2));
+
+// Re-derive what each cell's vegetation is growing towards under the current climate
+function refreshVegetation(world, cl, lagStep) {
+  const { elev, mountLv } = world;
+  for (const i of vegCells) {
+    const m = moistureNow(i, world), t = tempNow(i, world, cl);
+    vegMoist[i] += (m - vegMoist[i]) * lagStep;
+    const b = classifyBiome(elev[i], t, vegMoist[i], cl.seaLv, mountLv);
+    const vigour = Math.min(1, t / 0.8, m / 0.6);
+    vegCover[i]   = VEG_COVER[b];
+    growRate[i]   = 1 / lerp(GROW_SLOW, GROW_FAST, vigour);
+    fuelTarget[i] = FUEL_MAX[b];
+    fuelRate[i]   = 1 / FUEL_YEARS[b];
+  }
+}
+
+function initVegetation(world) {
+  const { elev, seaLv, mountLv, moist, fuel0, riverCourse } = world;
+  vegCells = [];
+  for (let i = 0; i < N; i++)
+    if (elev[i] >= seaLv - GLACIAL_SEA_AMP && elev[i] < mountLv + BWE && !riverCourse[i]) vegCells.push(i);
+  stage.fill(0); fuel.fill(0); vegCover.fill(0); rainOffset.fill(0);
+  vegMoist.set(moist);
+  refreshVegetation(world, climateAt(0, world), 0);
+  for (const i of vegCells)
+    if (vegCover[i] > 0) { stage[i] = 1; fuel[i] = fuel0[i] * fuelTarget[i]; }
+}
+
+function updateVegetation(year, world) {
+  const cl = climateAt(year, world), { elev } = world;
+  if (year % VEG_REFRESH === 0) {
+    updateRain(year, world);
+    refreshVegetation(world, cl, 1 - Math.exp(-VEG_REFRESH / VEG_LAG));
+  }
+  for (const i of vegCells) {
+    // Sea and ice clear the land; it regrows from bare ground when they retreat
+    if (elev[i] < cl.seaLv) { stage[i] = 0; fuel[i] = 0; fireState[i] = 0; continue; }
+    if (vegCover[i] === 0)  { stage[i] = 0; fuel[i] = 0; if (fireState[i] < 0) fireState[i]++; continue; }
+    if (fireState[i] > 0) continue;
+    if (fireState[i] < 0) fireState[i]++;
+    stage[i] = Math.min(1, stage[i] + growRate[i]);
+    fuel[i] += (fuelTarget[i] * stage[i] - fuel[i]) * fuelRate[i];
+  }
+}
+
+// Colour of regrowing land: bare soil → grass → shrub. The mature biome colour
+// takes over as the stage approaches 1.
+const SOIL_RGB = [78, 62, 44];
+function regrowthColor(s) {
+  const [a, b, f] = s < 0.3 ? [SOIL_RGB, BGR[B.GRASSLAND], s / 0.3]
+                            : [BGR[B.GRASSLAND], BGR[B.SHRUBLAND], Math.min(1, (s - 0.3) / 0.35)];
+  return [lerp(a[0], b[0], f), lerp(a[1], b[1], f), lerp(a[2], b[2], f)];
+}
+
+// ── Wildfire ──────────────────────────────────────────────────────────────
+// Worldwide fire weather: mostly mild, with occasional severe droughts. One random
+// value per decade, smoothly interpolated.
+function droughtAt(year, seed) {
+  const d = Math.floor(year / 10), f = (year / 10) - d;
+  const node = k => makeRNG(seed, k, 0x6D2B79F5)();
+  return 0.25 + 2.25 * Math.pow(lerp(node(d), node(d + 1), f * f * (3 - 2 * f)), 4);
+}
+
 function updateFire(year, world) {
   const rng = makeRNG(world.seed, year, 0xF1235EED);
-  const { temp, moist, elev, mountLv, riverCourse } = world;
-  const { driftOffset, glacialTempOff, seaLv } = climateAt(year, world);
+  const { elev, mountLv, riverCourse } = world;
+  const cl = climateAt(year, world);
+  const drought = droughtAt(year, world.seed);
 
-  // Flammability under this year's climate and sea level (annual mean, no season)
+  // Can this cell burn under this year's climate and sea level? (biome flammability)
   const flammability = i => {
-    if (elev[i] < seaLv || riverCourse[i]) return 0;
-    const absLat = Math.abs(0.5 - ((i / W) | 0) / (H - 1)) * 2;
-    const t = temp[i] + driftOffset + volcanicTempOffset + glacialTempOff * absLat;
-    return FLAMMABILITY[classifyBiome(elev[i], Math.max(0, Math.min(1, t)), moist[i], seaLv, mountLv)];
+    if (elev[i] < cl.seaLv || riverCourse[i]) return 0;
+    return FLAMMABILITY[classifyBiome(elev[i], tempNow(i, world, cl), vegMoist[i], cl.seaLv, mountLv)];
+  };
+  // Overall burn risk: needs built-up fuel, and rises with heat, dryness and drought.
+  // Forests left over from a wetter era (vegMoist > current rainfall) are tinder.
+  const risk = i => {
+    if (fuel[i] < 0.25) return 0;
+    const fl = flammability(i);
+    if (fl === 0) return 0;
+    const m    = moistureNow(i, world);
+    const load = Math.min(1, (fuel[i] - 0.25) / 0.5);
+    const dying = 1 + 6 * Math.max(0, vegMoist[i] - m);
+    const heat  = Math.exp(5 * (tempNow(i, world, cl) - world.temp[i]));
+    return fl * load * (1 - m) * dying * heat * drought;
+  };
+  const ignite = i => {
+    fireState[i] = 2 + (rng() * 3 | 0);  // burns for 2–4 years
+    burnList[burnCount++] = i;
   };
 
-  // Spread from currently burning cells (using state at start of this year)
-  for (let i = 0; i < N; i++) {
-    if (fireState[i] <= 0) continue;
-    const cx = i % W, cy = (i / W) | 0;
-    for (let dy = -1; dy <= 1; dy++) {
-      for (let dx = -1; dx <= 1; dx++) {
-        if (!dx && !dy) continue;
-        const nx = cx + dx, ny = cy + dy;
-        if (nx < 0 || nx >= W || ny < 0 || ny >= H) continue;
-        const ni = ny * W + nx;
-        if (fireState[ni] !== 0) continue;
-        const fl = flammability(ni);
-        if (fl === 0) continue;
-        // Prevailing west→east wind: eastern cells are downwind and more likely to ignite
-        const windF = dx === 1 ? 1.8 : dx === -1 ? 0.4 : 1.0;
-        const vertF = dy !== 0 ? 0.85 : 1.0;
-        if (rng() < 0.30 * fl * (1 - moist[ni]) * windF * vertF) {
-          fireState[ni] = 3 + (rng() * 5 | 0);  // 3–7 years of fuel
+  // Random strikes
+  for (let k = 0; k < IGNITION_TRIES; k++) {
+    const i = rng() * N | 0;
+    if (fireState[i] === 0 && rng() < IGNITION_BASE * risk(i)) ignite(i);
+  }
+
+  // Spread: every burning cell first, then each newly lit front in turn
+  let from = 0;
+  for (let round = 0; round < FIRE_ROUNDS && from < burnCount; round++) {
+    const to = burnCount;
+    for (let k = from; k < to; k++) {
+      const cx = burnList[k] % W, cy = (burnList[k] / W) | 0;
+      for (let dy = -1; dy <= 1; dy++) {
+        for (let dx = -1; dx <= 1; dx++) {
+          if (!dx && !dy) continue;
+          const nx = cx + dx, ny = cy + dy;
+          if (nx < 0 || nx >= W || ny < 0 || ny >= H) continue;
+          const ni = ny * W + nx;
+          if (fireState[ni] !== 0) continue;
+          // Prevailing west→east wind: eastern cells are downwind and more likely to ignite
+          const windF = dx === 1 ? 1.8 : dx === -1 ? 0.4 : 1.0;
+          const vertF = dy !== 0 ? 0.85 : 1.0;
+          if (rng() < FIRE_BASE * risk(ni) * windF * vertF) ignite(ni);
         }
       }
     }
+    from = to;
   }
 
-  // Advance all fire states: burning decrements; at 0 transitions to charred; charred recovers toward 0
-  // Cells flooded by rising seas lose any fire or char.
-  for (let i = 0; i < N; i++) {
-    if      (elev[i] < seaLv)  { fireState[i] = 0; }
-    else if (fireState[i] > 0) { if (--fireState[i] === 0) fireState[i] = -CHAR_DURATION; }
-    else if (fireState[i] < 0) { fireState[i]++; }
+  // Burn down; finished cells become charred bare ground. Fires reached by ice go out.
+  let kept = 0;
+  for (let k = 0; k < burnCount; k++) {
+    const i = burnList[k];
+    if (fireState[i] <= 0) continue;  // already flooded
+    if (--fireState[i] === 0 || flammability(i) === 0) {
+      fireState[i] = -CHAR_DURATION; stage[i] = 0; fuel[i] = 0;
+    } else burnList[kept++] = i;
   }
-
-  // Random ignitions — a handful of attempts each year
-  for (let k = 0; k < 5; k++) {
-    const i = rng() * N | 0;
-    if (fireState[i] !== 0) continue;
-    const fl = flammability(i);
-    if (fl > 0 && rng() < 0.15 * fl * (1 - moist[i])) {
-      fireState[i] = 3 + (rng() * 5 | 0);
-    }
-  }
+  burnCount = kept;
 }
 
 function updateVolcano(year, world) {
@@ -666,10 +820,12 @@ const speedBtns     = document.querySelectorAll('.speed-btn');
 const mSeasonDot    = document.getElementById('mSeasonDot');
 const mDriftDot     = document.getElementById('mDriftDot');
 const mGlacialDot   = document.getElementById('mGlacialDot');
+const mRainDot      = document.getElementById('mRainDot');
 
-// Update the three climate cycle meters.
+// Update the four climate cycle meters.
 // Each phase is in [-1, +1]: -1 = peak cold/winter, 0 = neutral, +1 = peak warm/summer.
-function updateMeters(sPh, dPh, gPh) {
+// For rain, -1 = greenest and +1 = most arid.
+function updateMeters(sPh, dPh, gPh, rPh) {
   const pct = p => `${((p + 1) * 50).toFixed(1)}%`;
   const col = p => {
     // Cold end: icy blue-white. Neutral: blue-grey. Warm end: amber.
@@ -681,6 +837,8 @@ function updateMeters(sPh, dPh, gPh) {
   mSeasonDot.style.left        = pct(sPh);
   mDriftDot.style.left         = pct(dPh);
   mGlacialDot.style.left       = pct(gPh);
+  mRainDot.style.left          = pct(rPh);
+  mRainDot.style.background    = col(rPh);
   mSeasonDot.style.background  = col(sPh);
   mDriftDot.style.background   = col(dPh);
   mGlacialDot.style.background = col(gPh);
@@ -731,20 +889,21 @@ function tick(timestamp) {
 
   yearDisplayEl.textContent = year.toLocaleString();
 
-  // Advance the discrete annual simulation, one step for every year. Volcanoes go
-  // first so fire sees the same year's volcanic cooling.
+  // Advance the discrete annual simulation, one step for every year. Order matters:
+  // volcanic cooling, then vegetation (with rainfall), then fire.
   while (lastSimYear < year) {
     lastSimYear++;
     updateVolcano(lastSimYear, currentWorld);
+    updateVegetation(lastSimYear, currentWorld);
     updateFire(lastSimYear, currentWorld);
   }
 
   // Compute raw phases in [-1, +1] for simulation and meters
   const seasonPhase    = Math.sin(yearFrac * Math.PI * 2);
-  const { driftPhase, glacialPhase, driftOffset, glacialTempOff, seaLv: glacialSeaLv } = climateAt(elapsed, currentWorld);
+  const { driftPhase, glacialPhase, aridPhase, driftOffset, glacialTempOff, seaLv: glacialSeaLv } = climateAt(elapsed, currentWorld);
   const globalOffset   = driftOffset + volcanicTempOffset;
   const animBiomes     = simulateSeason(currentWorld, yearFrac, globalOffset, glacialTempOff, glacialSeaLv);
-  updateMeters(seasonPhase, driftPhase, glacialPhase);
+  updateMeters(seasonPhase, driftPhase, glacialPhase, aridPhase);
 
   // Blend smooth colours toward targets.
   // Burning cells snap quickly; charred and normal cells use the standard rate.
@@ -764,17 +923,21 @@ function tick(timestamp) {
       } else if (fireState[i] > 0) {
         // Burning — snap to fire colour immediately
         [tr, tg, tb] = FIRE_RGB; useAlpha = fastAlpha;
-      } else if (fireState[i] < 0) {
-        // Charred — blend from ash back toward biome colour as cell recovers
-        const f = -fireState[i] / CHAR_DURATION;  // 1 = just burned, 0 = fully recovered
-        const tAdj = Math.max(0, Math.min(1, currentWorld.temp[i] + tShift));
-        const sc = softBiomeColor(currentWorld.elev[i], tAdj, currentWorld.moist[i], glacialSeaLv, currentWorld.mountLv);
-        tr = CHAR_RGB[0] + (sc[0] - CHAR_RGB[0]) * (1 - f);
-        tg = CHAR_RGB[1] + (sc[1] - CHAR_RGB[1]) * (1 - f);
-        tb = CHAR_RGB[2] + (sc[2] - CHAR_RGB[2]) * (1 - f);
       } else {
+        const h    = currentWorld.elev[i];
         const tAdj = Math.max(0, Math.min(1, currentWorld.temp[i] + tShift));
-        [tr, tg, tb] = softBiomeColor(currentWorld.elev[i], tAdj, currentWorld.moist[i], glacialSeaLv, currentWorld.mountLv);
+        [tr, tg, tb] = softBiomeColor(h, tAdj, vegMoist[i], glacialSeaLv, currentWorld.mountLv);
+        // Scars and regrowth, hidden under snow and fading out at the waterline
+        const show = Math.max(0, Math.min(1, (h - glacialSeaLv) / BWE)) * Math.max(0, Math.min(1, (tAdj - 0.12) / 0.06));
+        if (show > 0 && vegCover[i] > 0 && stage[i] < 1) {
+          const c = regrowthColor(stage[i]);
+          const w = (1 - stage[i] * stage[i]) * Math.min(1, vegCover[i] * 1.5) * show;
+          tr += (c[0] - tr) * w; tg += (c[1] - tg) * w; tb += (c[2] - tb) * w;
+        }
+        if (show > 0 && fireState[i] < 0) {
+          const w = -fireState[i] / CHAR_DURATION * show;  // 1 = just burned
+          tr += (CHAR_RGB[0] - tr) * w; tg += (CHAR_RGB[1] - tg) * w; tb += (CHAR_RGB[2] - tb) * w;
+        }
       }
 
       // Volcano visual lifecycle — three phases, all force-setting sr/sg/sb so
@@ -858,13 +1021,15 @@ function build(seed) {
   animStartTime = null;
   lastTimestamp = 0;  // reset dt so first animated frame has no stale delta
   yearDisplayEl.textContent = '0';
-  updateMeters(0, 0, 0);
+  updateMeters(0, 0, 0, 0);
 
-  // Reset fire and volcano state for the new world
+  // Reset vegetation, fire and volcano state for the new world
   fireState = new Int16Array(N);
+  burnCount = 0;
   volcanoEvents = [];
   volcanicTempOffset = 0;
   lastSimYear = 0;
+  initVegetation(currentWorld);
   mountainCells = [];
   for (let i = 0; i < N; i++) {
     if (currentWorld.biomes[i] === B.MOUNTAIN || currentWorld.biomes[i] === B.SNOW_PEAK) mountainCells.push(i);

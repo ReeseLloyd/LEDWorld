@@ -1,6 +1,6 @@
 # LEDWorld
 
-**Version 1.9**
+**Version 2.0**
 
 LEDWorld is a single-file, self-contained HTML application that procedurally generates planet-scale world maps rendered as glowing LED dot-matrix displays. Every world is deterministic — any world can be exactly reproduced from its seed. No server, no dependencies, no installation required.
 
@@ -78,7 +78,15 @@ Layered on top of the seasonal cycle is a long-term **climate drift**: a slow si
 
 Beneath both of these is a deep-time **glacial cycle** with a 2,000-year period. Like seasons, its temperature effect is latitude-weighted — strongest at the poles and zero at the equator — so ice sheets visibly advance from both poles toward mid-latitudes during cold phases and retreat during warm interglacials. Sea level shifts in phase with global temperature: warm interglacials flood low-lying coastlines while glacial maxima expose continental shelves. The sea level shift is ±0.020 normalised elevation units, producing visible coastline changes best observed at ×100 or higher speed.
 
-**Wildfires** ignite and spread through flammable land, following the current climate and coastline: ice, rivers and flooded land do not burn, while newly exposed or warmed land can. Rare **volcanic eruptions** (about one per 800 years on average) spread ash and cool the whole planet for decades, visibly shifting biomes. Every simulated year is computed, so the same seed gives the same fire and eruption history at any speed. If the browser cannot keep up, or the tab is hidden, the clock slows or waits rather than skipping years.
+**Rain belts** move too. The latitude moisture bands slide north and south over 1,300 years, while the subtropics swing between arid and green over 900 years, so deserts and forests trade places. The RAIN meter shows this second cycle (amber = arid, blue = green). Both start at zero, so a world's year-0 map does not depend on them.
+
+**Vegetation** is alive. Burned, thawed or newly exposed land regrows from bare soil through grass and shrub to its mature biome, taking roughly 60 years in warm, wet places and up to 250 in cold or dry ones. It adapts to changes in rainfall with a lag of about 40 years, so forests can outlive the climate that grew them. Fuel builds up as plants mature.
+
+**Wildfires** need that fuel. Recent scars act as firebreaks, and fire risk rises with heat, dryness, dying forest and occasional worldwide droughts. The result is boom and bust: quiet spells that can last a century or more, then large fires. Ice, rivers and water do not burn.
+
+Rare **volcanic eruptions** (about one per 800 years on average) spread ash and cool the whole planet for decades, visibly shifting biomes.
+
+Every simulated year is computed, so the same seed gives the same history at any speed. If the browser cannot keep up, or the tab is hidden, the clock slows or waits rather than skipping years.
 
 ### URL Parameters
 
@@ -156,6 +164,7 @@ The generation pipeline already separates temperature and moisture into independ
 
 | Version | Changes |
 |---|---|
+| **2.0** | Living world: moving rain belts and desert/green cycles, vegetation that regrows in stages and lags the climate, and boom-and-bust wildfires driven by fuel, dryness and drought; RAIN meter added. Maps are unchanged, but fire histories differ from v1.9 |
 | **1.9** | Simulation fixes: eruptions no longer cluster or go missing (properly mixed per-year random streams); volcanic winter now visible; fire follows current climate and sea level; no years skipped on large time jumps. Maps are unchanged, but fire and eruption histories differ from v1.8 |
 | **1.8** | Redesign volcano lifecycle: three distinct phases (eruption glow → cooling lava → ash cloud), all force-setting colours to be visible at any speed; ash is pale warm grey (lighter than mountain terrain); fix clipping bug that limited glow to 4-cell radius; probability 1/500→1/800; add COOLING_END and COOLING_RADIUS constants |
 | **1.7** | Fix volcanism: seed stored on world object so eruptions are world-specific; eruption glow force-set to bypass smooth blending (was invisible at high speed); radius 5→8 cells, duration 5→12 years, probability 1/800→1/500 |
